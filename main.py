@@ -26,9 +26,6 @@ MONITORED_CHANNEL_USERNAMES = (
     "GoldBlackFx",
 )
 
-# القناة الخاصة بك: أي رسالة تنزل فيها تُنسخ لحظيا للقنوات الأربعة (بدون تحويل)
-SOURCE_CHANNEL_ID = -1002834994329
-
 FORBIDDEN_LINK_MARKERS = (
     "https://t.me/+",
     "https://t.me/addlist/",
@@ -256,93 +253,6 @@ async def sweep_loop(client, targets, resolved_ids):
 
 
 # ==============================
-# RELAY: نسخ رسائل قناتك للقنوات الأربعة (بدون تحويل)
-# ==============================
-
-async def _send_one(client, target, coro_factory, label):
-    for attempt in range(3):
-        try:
-            await coro_factory()
-            return
-        except errors.FloodWaitError as error:
-            log(f"⏳ FloodWait {error.seconds}s while relaying to {label}")
-            await asyncio.sleep(error.seconds + 1)
-        except Exception as error:
-            log(f"❌ Relay to {label} failed: {error!r}")
-            await asyncio.sleep(0.5)
-
-
-def make_relay_handlers(client, relay_targets):
-    """relay_targets: قائمة (entity, label)"""
-
-    async def single_handler(event):
-        try:
-            message = event.message
-            # الألبومات تُعالج بمعالج الألبوم
-            if getattr(message, "grouped_id", None):
-                return
-            # لا ننسخ المخالفات (ستيكر / روابط انضمام)
-            if get_violation_reason(message):
-                log(f"⛔ Relay skipped for message {message.id} (violation)")
-                return
-            # تجاهل الرسائل الخدمية (تثبيت، تغيير اسم...)
-            if getattr(message, "action", None):
-                return
-
-            tasks = [
-                _send_one(
-                    client,
-                    entity,
-                    lambda entity=entity: client.send_message(entity, message),
-                    label,
-                )
-                for entity, label in relay_targets
-            ]
-            await asyncio.gather(*tasks)
-            log(f"📤 Relayed message {message.id} to {len(relay_targets)} channels")
-        except Exception as error:
-            log(f"❌ Relay handler error: {error!r}")
-
-    async def album_handler(event):
-        try:
-            messages = event.messages
-            if any(get_violation_reason(m) for m in messages):
-                log("⛔ Relay skipped for album (violation)")
-                return
-
-            files = [m.media for m in messages]
-            captions = [m.text or "" for m in messages]
-
-            tasks = [
-                _send_one(
-                    client,
-                    entity,
-                    lambda entity=entity: client.send_file(
-                        entity, files, caption=captions
-                    ),
-                    label,
-                )
-                for entity, label in relay_targets
-            ]
-            await asyncio.gather(*tasks)
-            log(f"📤 Relayed album ({len(messages)} items) to {len(relay_targets)} channels")
-        except Exception as error:
-            log(f"❌ Album relay error: {error!r}")
-
-    return single_handler, album_handler
-
-
-async def resolve_source_channel(client):
-    async for dialog in client.iter_dialogs():
-        if dialog.id == SOURCE_CHANNEL_ID:
-            return dialog.entity
-    raise RuntimeError(
-        "The connected Telegram account cannot find your source channel "
-        f"({SOURCE_CHANNEL_ID}) in its dialogs. Make sure the account is a member."
-    )
-
-
-# ==============================
 # RESOLVE CHANNELS
 # ==============================
 
@@ -388,7 +298,6 @@ async def resolve_monitor_targets(client, me):
         target_labels.append(f"@{username}")
 
     final_targets = []
-    final_labels = []
     resolved_ids = []
     seen = set()
 
@@ -421,11 +330,10 @@ async def resolve_monitor_targets(client, me):
         seen.add(peer_id)
 
         final_targets.append(entity)
-        final_labels.append(label)
         resolved_ids.append(peer_id)
         log(f"   ✔ {label} -> {peer_id}")
 
-    return final_targets, resolved_ids, final_labels
+    return final_targets, resolved_ids
 
 
 # ==============================
@@ -434,7 +342,7 @@ async def resolve_monitor_targets(client, me):
 
 async def main():
     log("=" * 50)
-    log("🚀 TELEGRAM CHANNEL MODERATOR + RELAY")
+    log("🚀 TELEGRAM CHANNEL MODERATOR")
     log("=" * 50)
 
     api_id, api_hash, string_session = load_telegram_config()
@@ -460,22 +368,11 @@ async def main():
         ) from error
 
     me = await client.get_me()
-    monitor_targets, resolved_channel_ids, target_labels = (
-        await resolve_monitor_targets(client, me)
-    )
+    monitor_targets, resolved_channel_ids = await resolve_monitor_targets(client, me)
 
-    # --- الحذف (كما هو) ---
     handler = make_message_handler(client)
     client.add_event_handler(handler, events.NewMessage(chats=monitor_targets))
     client.add_event_handler(handler, events.MessageEdited(chats=monitor_targets))
-
-    # --- النسخ من قناتك للقنوات الأربعة ---
-    source_entity = await resolve_source_channel(client)
-    relay_targets = list(zip(monitor_targets, target_labels))
-    single_handler, album_handler = make_relay_handlers(client, relay_targets)
-    client.add_event_handler(single_handler, events.NewMessage(chats=[source_entity]))
-    client.add_event_handler(album_handler, events.Album(chats=[source_entity]))
-    log(f"📡 Relay active: {SOURCE_CHANNEL_ID} -> {len(relay_targets)} channels")
 
     username = getattr(me, "username", None) or "without username"
     log(f"✅ Telegram connected: @{username}")
